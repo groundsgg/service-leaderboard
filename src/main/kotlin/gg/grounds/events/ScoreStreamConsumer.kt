@@ -1,6 +1,5 @@
 package gg.grounds.events
 
-import com.fasterxml.jackson.databind.ObjectMapper
 import gg.grounds.rest.InvalidRequestException
 import gg.grounds.rest.LeaderboardResource
 import gg.grounds.rest.SubmitScoreRequest
@@ -16,6 +15,7 @@ import jakarta.inject.Inject
 import java.time.Duration
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
+import tools.jackson.databind.ObjectMapper
 
 /**
  * Applies score submissions from the LEADERBOARD_SCORES stream.

@@ -1,6 +1,5 @@
 package gg.grounds.events
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import gg.grounds.domain.LeaderboardRepository
 import gg.grounds.domain.SubmitMode
 import gg.grounds.domain.SubmitOutcome
@@ -21,6 +20,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import tools.jackson.module.kotlin.jacksonObjectMapper
 
 /** What a stream message turns into: applied, deduplicated, discarded, or left for a retry. */
 class ScoreStreamConsumerTest {

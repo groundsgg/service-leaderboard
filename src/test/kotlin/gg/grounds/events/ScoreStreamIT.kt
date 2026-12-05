@@ -1,6 +1,5 @@
 package gg.grounds.events
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
 import gg.grounds.domain.LeaderboardRepository
 import gg.grounds.domain.SubmitMode
 import gg.grounds.persistence.IdempotencyPruner
@@ -23,6 +22,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import tools.jackson.module.kotlin.jacksonObjectMapper
 
 /**
  * The stream consumer and the ledger against a real JetStream and a real Postgres: these are the
