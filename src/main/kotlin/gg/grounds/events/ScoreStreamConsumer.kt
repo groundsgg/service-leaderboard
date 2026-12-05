@@ -29,8 +29,8 @@ import tools.jackson.databind.ObjectMapper
  * counting twice. A message without one, or one that can never be applied, is terminated rather
  * than retried forever. A transient failure (the database) is redelivered after a delay.
  *
- * One message in flight at a time (`max_ack_pending = 1`): a REPLACE board must see a player's
- * scores in the order they were published, and a retried message must not be overtaken by the next.
+ * The durable limits in-flight work to one message. Versioned REPLACE writes are also fenced in
+ * Postgres across retries, consumer replicas and the HTTP transport.
  */
 @ApplicationScoped
 class ScoreStreamConsumer

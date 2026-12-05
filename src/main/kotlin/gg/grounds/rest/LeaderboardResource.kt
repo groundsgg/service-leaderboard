@@ -62,6 +62,9 @@ constructor(
         val playerId = parsePlayerId(body.playerId)
         val score = body.score ?: throw InvalidRequestException("score is required.")
         val mode = parseMode(body.mode)
+        if (body.revision != null && (body.revision <= 0 || mode != SubmitMode.REPLACE)) {
+            throw InvalidRequestException("revision must be positive and requires REPLACE mode.")
+        }
         val seasonId = body.seasonId?.takeIf { it.isNotBlank() } ?: repo.activeSeason(board)
 
         val outcome =
@@ -71,6 +74,7 @@ constructor(
                 playerId = playerId,
                 score = score,
                 mode = mode,
+                revision = body.revision,
                 idempotencyKey = body.idempotencyKey?.takeIf { it.isNotBlank() },
             )
 

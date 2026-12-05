@@ -114,6 +114,7 @@ class LeaderboardReadsTest {
             score: Long,
             mode: SubmitMode,
             idempotencyKey: String?,
+            revision: Long?,
         ): SubmitOutcome {
             writtenSeason = seasonId
             return SubmitOutcome(score, 1, false)

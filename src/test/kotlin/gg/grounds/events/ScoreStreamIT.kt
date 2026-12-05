@@ -5,6 +5,7 @@ import gg.grounds.domain.SubmitMode
 import gg.grounds.persistence.IdempotencyPruner
 import gg.grounds.persistence.PostgresLeaderboardRepository
 import gg.grounds.rest.LeaderboardResource
+import gg.grounds.rest.SubmitScoreRequest
 import gg.grounds.support.TestInfra
 import gg.grounds.support.rankingReads
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -88,15 +89,25 @@ class ScoreStreamIT {
         mode: String,
         key: String?,
         msgId: String,
+        revision: Long? = null,
     ) {
         val body =
-            """{"playerId":"$player","score":$score,"mode":"$mode","idempotencyKey":${key?.let { "\"$it\"" } ?: "null"}}"""
+            jacksonObjectMapper()
+                .writeValueAsBytes(
+                    SubmitScoreRequest(
+                        player.toString(),
+                        score,
+                        mode,
+                        idempotencyKey = key,
+                        revision = revision,
+                    )
+                )
         nats
             .jetStream()
             .publish(
                 "leaderboard.score.submitted.$board",
                 Headers().add("Nats-Msg-Id", msgId),
-                body.toByteArray(),
+                body,
             )
     }
 
@@ -112,6 +123,107 @@ class ScoreStreamIT {
         while (System.nanoTime() < deadline && idle < 3) {
             if (consumer.drain() == 0) idle++ else idle = 0
         }
+    }
+
+    @Test
+    fun `a failed older replace redelivered after a newer write cannot roll the board back`() {
+        val player = UUID.randomUUID()
+        val http = LeaderboardResource(repo, topLimitCap = 1000, reads = rankingReads(repo))
+        var failOlder = true
+        val racing =
+            object : LeaderboardRepository by repo {
+                override fun activeSeason(boardId: String): String {
+                    if (failOlder) {
+                        failOlder = false
+                        val newer =
+                            SubmitScoreRequest(
+                                player.toString(),
+                                210,
+                                "REPLACE",
+                                idempotencyKey = "new",
+                                revision = 2,
+                            )
+                        http.submitScore(boardId, newer)
+                        check(score(boardId, player) == 210L)
+                        throw IllegalStateException("earlier score transaction interrupted")
+                    }
+                    return repo.activeSeason(boardId)
+                }
+            }
+        publish("duel", player, 450, "REPLACE", "old", "old", revision = 1)
+        drainUntilIdle(consumer(racing))
+        assertEquals(
+            1.0,
+            registry.counter("leaderboard.consumer.messages", "outcome", "retry").count(),
+        )
+        assertEquals(210L, score("duel", player), "the redelivery must preserve the newer score")
+    }
+
+    @Test
+    fun `revision survives event key pruning, duplicate delivery and season rollover`() {
+        val player = UUID.randomUUID()
+        val consumer = consumer()
+        publish("duel", player, 90, "REPLACE", "accepted", "a", revision = 8)
+        drainUntilIdle(consumer)
+        repo.seasonReset("duel", "s0", "s1")
+        val duplicate =
+            repo.submitScore("duel", "s1", player, 90, SubmitMode.REPLACE, "accepted", 8)
+        assertEquals(
+            0,
+            duplicate.rank,
+            "a versioned duplicate after reset has no active-season rank",
+        )
+
+        dataSource.connection.use { c ->
+            c.createStatement().use {
+                it.executeUpdate(
+                    "UPDATE leaderboard_submit_idempotency SET seen_at = now() - interval '9 days'"
+                )
+            }
+        }
+        assertEquals(1, IdempotencyPruner(dataSource, Duration.ofDays(8), true).prune())
+        publish("duel", player, 90, "REPLACE", "accepted", "republished", revision = 8)
+        publish("duel", player, 300, "REPLACE", "older", "late", revision = 7)
+        drainUntilIdle(consumer)
+        assertEquals(null, repo.getPlayerRank("duel", "s1", player))
+        assertEquals(90L, score("duel", player))
+        assertEquals(
+            2.0,
+            registry.counter("leaderboard.consumer.messages", "outcome", "deduplicated").count(),
+        )
+
+        publish("duel", player, 20, "REPLACE", "next", "next", revision = 9)
+        drainUntilIdle(consumer)
+        assertEquals(20L, repo.getPlayerRank("duel", "s1", player)?.score)
+        assertEquals(90L, score("duel", player))
+    }
+
+    @Test
+    fun `concurrent distinct revision writes preserve the highest revision for each board`() {
+        val player = UUID.randomUUID()
+        val start = CountDownLatch(1)
+        Executors.newFixedThreadPool(4).use { pool ->
+            val futures =
+                (1L..16L).map { revision ->
+                    pool.submit {
+                        start.await()
+                        repo.submitScore(
+                            "duel",
+                            "s0",
+                            player,
+                            -revision,
+                            SubmitMode.REPLACE,
+                            "r$revision",
+                            revision,
+                        )
+                    }
+                }
+            start.countDown()
+            futures.forEach { it.get(10, TimeUnit.SECONDS) }
+        }
+        assertEquals(-16L, score("duel", player))
+        repo.submitScore("other", "s0", player, 5, SubmitMode.REPLACE, "different-board", 1)
+        assertEquals(5L, score("other", player))
     }
 
     @Test

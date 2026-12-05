@@ -31,6 +31,18 @@ class LeaderboardResourceTest {
     private val resource = LeaderboardResource(repo, topLimitCap = 1000, reads = rankingReads(repo))
 
     @Test
+    fun `a revision requires a positive value and REPLACE mode`() {
+        listOf("MAX" to 1L, "ACCUMULATE" to 1L, "REPLACE" to 0L).forEach { (mode, revision) ->
+            assertThrows<InvalidRequestException> {
+                resource.submitScore(
+                    BOARD,
+                    SubmitScoreRequest(PLAYER.toString(), 12, mode, revision = revision),
+                )
+            }
+        }
+    }
+
+    @Test
     fun `table reads are capped and reject more than four metrics`() {
         assertEquals("s0", resource.table(BOARD, 5000, "s0", emptyList()).seasonId)
         assertEquals(listOf(BOARD), resource.table(BOARD, 1, "s0", emptyList()).metrics)
@@ -248,6 +260,7 @@ class LeaderboardResourceTest {
             score: Long,
             mode: SubmitMode,
             idempotencyKey: String?,
+            revision: Long?,
         ): SubmitOutcome {
             lastSubmitSeason = seasonId
             lastSubmitMode = mode

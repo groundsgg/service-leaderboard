@@ -26,6 +26,7 @@ interface LeaderboardRepository {
         score: Long,
         mode: SubmitMode,
         idempotencyKey: String?,
+        revision: Long? = null,
     ): SubmitOutcome
 
     /**

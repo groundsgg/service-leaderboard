@@ -46,7 +46,7 @@ class ScoreStreamConsumerTest {
 
     @Test
     fun `a score is applied to the board named by the rest of the subject`() {
-        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull()))
+        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull(), anyOrNull()))
             .doReturn(SubmitOutcome(2512, 1, deduplicated = false))
 
         val outcome = consumer.handle("leaderboard.score.submitted.bedwars.solos", body())
@@ -60,12 +60,13 @@ class ScoreStreamConsumerTest {
                 eq(2512L),
                 eq(SubmitMode.REPLACE),
                 eq("m1:$PLAYER"),
+                anyOrNull(),
             )
     }
 
     @Test
     fun `a redelivered score is acknowledged as a duplicate, not applied again`() {
-        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull()))
+        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull(), anyOrNull()))
             .doReturn(SubmitOutcome(2512, 1, deduplicated = true))
 
         assertEquals(
@@ -80,7 +81,8 @@ class ScoreStreamConsumerTest {
             ScoreStreamConsumer.Outcome.INVALID,
             consumer.handle("leaderboard.score.submitted.duel", body(key = null)),
         )
-        verify(repo, never()).submitScore(any(), any(), any(), any(), any(), anyOrNull())
+        verify(repo, never())
+            .submitScore(any(), any(), any(), any(), any(), anyOrNull(), anyOrNull())
     }
 
     @Test
@@ -101,7 +103,7 @@ class ScoreStreamConsumerTest {
 
     @Test
     fun `a database failure is thrown so the message is redelivered`() {
-        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull()))
+        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull(), anyOrNull()))
             .doThrow(RuntimeException(SQLException("connection refused")))
 
         assertThrows<RuntimeException> {

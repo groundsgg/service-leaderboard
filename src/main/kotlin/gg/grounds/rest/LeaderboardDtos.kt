@@ -38,6 +38,11 @@ data class SubmitScoreRequest(
         examples = ["<matchId>:<playerId>"],
     )
     val idempotencyKey: String? = null,
+    @get:Schema(
+        description =
+            "Optional positive REPLACE revision. Revisions must increase per board and player across seasons. Equal or older revisions leave the score unchanged."
+    )
+    val revision: Long? = null,
 )
 
 @Schema(name = "SubmitScoreResponse", description = "The board after the submission.")
@@ -48,7 +53,8 @@ data class SubmitScoreResponse(
     val rank: Int,
     @get:Schema(description = "The season the submission was attributed to.") val seasonId: String,
     @get:Schema(
-        description = "True when the idempotency key matched an earlier submit and nothing changed."
+        description =
+            "True when an earlier submission or an equal or newer revision made this write unnecessary."
     )
     val deduplicated: Boolean,
 )
