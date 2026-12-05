@@ -27,6 +27,30 @@ class BoardIndexIT {
         repo.submitScore(board, season, player, score, SubmitMode.REPLACE, idempotencyKey = null)
 
     @Test
+    fun `table values include secondary scores outside its top slice without changing primary ranks`() {
+        score("getdown.wins", ALICE, 10)
+        score("getdown.wins", BOB, 8)
+        score("getdown.games", ALICE, 0)
+        score("getdown.games", BOB, 4)
+        score("getdown.games", UUID.randomUUID(), 1000)
+        score("getdown.points", ALICE, 99, season = "old")
+        val rows =
+            repo.getTable(
+                "getdown.wins",
+                "s0",
+                listOf("getdown.wins", "getdown.games", "getdown.points"),
+                2,
+            )
+        assertEquals(listOf(ALICE, BOB), rows.map { it.playerId })
+        assertEquals(listOf(1, 2), rows.map { it.rank })
+        assertEquals(0L, rows[0].values["getdown.games"])
+        assertEquals(4L, rows[1].values["getdown.games"])
+        assertTrue(rows[0].values.containsKey("getdown.points"))
+        assertEquals(null, rows[0].values["getdown.points"])
+        assertEquals(10L, rows[0].score)
+    }
+
+    @Test
     fun `a player's boards carry the rank they hold on each`() {
         score("bedwars-solo", ALICE, 2600)
         score("bedwars-solo", BOB, 2700)

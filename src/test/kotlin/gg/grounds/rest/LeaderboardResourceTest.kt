@@ -7,6 +7,7 @@ import gg.grounds.domain.PlayerRank
 import gg.grounds.domain.SeasonResetResult
 import gg.grounds.domain.SubmitMode
 import gg.grounds.domain.SubmitOutcome
+import gg.grounds.domain.TableEntry
 import gg.grounds.domain.TopEntry
 import jakarta.ws.rs.core.SecurityContext
 import java.security.Principal
@@ -27,6 +28,18 @@ class LeaderboardResourceTest {
 
     private val repo = FakeRepository()
     private val resource = LeaderboardResource(repo, topLimitCap = 1000)
+
+    @Test
+    fun `table reads are capped and reject more than four metrics`() {
+        assertEquals("s0", resource.table(BOARD, 5000, "s0", emptyList()).seasonId)
+        assertEquals(listOf(BOARD), resource.table(BOARD, 1, "s0", emptyList()).metrics)
+        assertThrows<InvalidRequestException> {
+            resource.table(BOARD, 100, "s0", listOf("a", "b", "c", "d"))
+        }
+        assertThrows<InvalidRequestException> {
+            resource.table(BOARD, 100, "bad/season", listOf("a"))
+        }
+    }
 
     @Test
     fun `a submission with no season lands in the board's active season`() {
@@ -245,6 +258,13 @@ class LeaderboardResourceTest {
             lastTopLimit = limit
             return top
         }
+
+        override fun getTable(
+            boardId: String,
+            seasonId: String,
+            metrics: List<String>,
+            limit: Int,
+        ) = top.map { TableEntry(it.rank, it.playerId, it.score, metrics.associateWith { null }) }
 
         override fun getPlayerRank(boardId: String, seasonId: String, playerId: UUID): PlayerRank? =
             playerRank
