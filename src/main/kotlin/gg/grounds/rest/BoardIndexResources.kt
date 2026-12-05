@@ -1,6 +1,7 @@
 package gg.grounds.rest
 
 import gg.grounds.domain.LeaderboardRepository
+import gg.grounds.reads.LeaderboardReads
 import jakarta.inject.Inject
 import jakarta.ws.rs.GET
 import jakarta.ws.rs.Path
@@ -61,7 +62,7 @@ class PlayerBoardsResource @Inject constructor(private val repo: LeaderboardRepo
 @Path("/v1/leaderboards/boards")
 @Tag(name = "Leaderboards", description = "Persistent player rankings per board and season.")
 @Produces(MediaType.APPLICATION_JSON)
-class BoardListResource @Inject constructor(private val repo: LeaderboardRepository) {
+class BoardListResource @Inject constructor(private val reads: LeaderboardReads) {
 
     @GET
     @Operation(
@@ -71,14 +72,5 @@ class BoardListResource @Inject constructor(private val repo: LeaderboardReposit
                 "it ranks there. Sorted by board id.",
     )
     @APIResponse(responseCode = "200", description = "The boards.")
-    fun boards(): BoardsResponse =
-        BoardsResponse(
-            repo.listBoards().map {
-                BoardSummaryResponse(
-                    boardId = it.boardId,
-                    seasonId = it.seasonId,
-                    players = it.players,
-                )
-            }
-        )
+    fun boards(): BoardsResponse = reads.boards()
 }

@@ -6,6 +6,7 @@ import gg.grounds.persistence.IdempotencyPruner
 import gg.grounds.persistence.PostgresLeaderboardRepository
 import gg.grounds.rest.LeaderboardResource
 import gg.grounds.support.TestInfra
+import gg.grounds.support.rankingReads
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import io.nats.client.Connection
 import io.nats.client.Nats
@@ -65,7 +66,12 @@ class ScoreStreamIT {
     ) =
         ScoreStreamConsumer(
             nats = NatsConnector(TestInfra.natsUrl),
-            resource = LeaderboardResource(repository, topLimitCap = 1000),
+            resource =
+                LeaderboardResource(
+                    repository,
+                    topLimitCap = 1000,
+                    reads = rankingReads(repository),
+                ),
             json = jacksonObjectMapper(),
             registry = registry,
             enabled = true,

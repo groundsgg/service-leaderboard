@@ -9,6 +9,7 @@ import gg.grounds.domain.SubmitMode
 import gg.grounds.domain.SubmitOutcome
 import gg.grounds.domain.TableEntry
 import gg.grounds.domain.TopEntry
+import gg.grounds.support.rankingReads
 import jakarta.ws.rs.core.SecurityContext
 import java.security.Principal
 import java.util.UUID
@@ -27,7 +28,7 @@ import org.junit.jupiter.api.assertThrows
 class LeaderboardResourceTest {
 
     private val repo = FakeRepository()
-    private val resource = LeaderboardResource(repo, topLimitCap = 1000)
+    private val resource = LeaderboardResource(repo, topLimitCap = 1000, reads = rankingReads(repo))
 
     @Test
     fun `table reads are capped and reject more than four metrics`() {
