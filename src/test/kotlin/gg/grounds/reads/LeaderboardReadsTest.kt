@@ -109,15 +109,16 @@ class LeaderboardReadsTest {
 
         override fun submitScore(
             boardId: String,
-            seasonId: String,
+            seasonId: String?,
             playerId: UUID,
             score: Long,
             mode: SubmitMode,
             idempotencyKey: String?,
             revision: Long?,
         ): SubmitOutcome {
-            writtenSeason = seasonId
-            return SubmitOutcome(score, 1, false)
+            val resolved = seasonId ?: activeSeason(boardId)
+            writtenSeason = resolved
+            return SubmitOutcome(score, 1, resolved, SubmitEffect.APPLIED)
         }
 
         override fun getPlayerRank(boardId: String, seasonId: String, playerId: UUID): PlayerRank? =

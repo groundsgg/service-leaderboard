@@ -6,6 +6,7 @@ import gg.grounds.persistence.IdempotencyPruner
 import gg.grounds.persistence.PostgresLeaderboardRepository
 import gg.grounds.rest.LeaderboardResource
 import gg.grounds.rest.SubmitScoreRequest
+import gg.grounds.rest.SubmitScoreResponse
 import gg.grounds.support.TestInfra
 import gg.grounds.support.rankingReads
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
@@ -14,6 +15,8 @@ import io.nats.client.Nats
 import io.nats.client.api.StorageType
 import io.nats.client.api.StreamConfiguration
 import io.nats.client.impl.Headers
+import java.sql.Connection as JdbcConnection
+import java.sql.PreparedStatement
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -125,29 +128,140 @@ class ScoreStreamIT {
         }
     }
 
+    /** Pause a real JDBC writer immediately before a chosen statement acquires its locks. */
+    private fun beforeSql(prefix: String, action: () -> Unit): LeaderboardRepository {
+        val wrapped =
+            object : DataSource by dataSource {
+                override fun getConnection(): JdbcConnection {
+                    val connection = dataSource.connection
+                    return object : JdbcConnection by connection {
+                        override fun prepareStatement(sql: String): PreparedStatement {
+                            if (sql.trimStart().startsWith(prefix)) action()
+                            return connection.prepareStatement(sql)
+                        }
+                    }
+                }
+            }
+        return PostgresLeaderboardRepository(wrapped)
+    }
+
+    @Test
+    fun `held implicit HTTP write resolves the active season after the earlier stream revision`() {
+        val player = UUID.randomUUID()
+        val atRevision = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val paused =
+            beforeSql("INSERT INTO leaderboard_score_revisions") {
+                atRevision.countDown()
+                check(resume.await(15, TimeUnit.SECONDS))
+            }
+        val http = LeaderboardResource(paused, 1000, rankingReads(paused))
+        Executors.newSingleThreadExecutor().use { pool ->
+            val newer =
+                pool.submit<SubmitScoreResponse> {
+                    http.submitScore(
+                        "duel",
+                        SubmitScoreRequest(
+                            player.toString(),
+                            210,
+                            "REPLACE",
+                            idempotencyKey = "new",
+                            revision = 2,
+                        ),
+                    )
+                }
+            try {
+                check(atRevision.await(10, TimeUnit.SECONDS))
+                check(repo.seasonReset("duel", "s0", "s1").closed)
+                publish("duel", player, 450, "REPLACE", "old", "old", revision = 1)
+                drainUntilIdle(consumer())
+                assertEquals(450L, repo.getPlayerRank("duel", "s1", player)?.score)
+            } finally {
+                resume.countDown()
+            }
+            val response = newer.get(10, TimeUnit.SECONDS)
+            assertEquals(210L, repo.getPlayerRank("duel", "s1", player)?.score)
+            assertEquals("s1", response.seasonId)
+            assertEquals(null, repo.getPlayerRank("duel", "s0", player))
+        }
+    }
+
+    @Test
+    fun `equal score advances revision without moving tied players or counting a score change`() {
+        val player = UUID.randomUUID()
+        val tied = UUID.randomUUID()
+        repo.submitScore("duel", "s0", player, 42, SubmitMode.REPLACE, "initial", 1)
+        repo.submitScore("duel", "s0", tied, 42, SubmitMode.REPLACE, "tie", 1)
+        dataSource.connection.use { c ->
+            c.prepareStatement(
+                    "UPDATE leaderboard_entries SET last_updated = CASE WHEN player_id = ? THEN timestamp '2000-01-01' ELSE timestamp '2001-01-01' END"
+                )
+                .use {
+                    it.setObject(1, player)
+                    it.executeUpdate()
+                }
+        }
+        val before = repo.getTop("duel", "s0", 2)
+        assertEquals(listOf(player, tied), before.map { it.playerId })
+
+        publish("duel", player, 42, "REPLACE", "same-value", "new", revision = 3)
+        publish("duel", player, 99, "REPLACE", "late", "late", revision = 2)
+        drainUntilIdle(consumer())
+
+        assertEquals(before, repo.getTop("duel", "s0", 2), "tie order and timestamps must survive")
+        assertEquals(
+            42L,
+            dataSource.connection.use { c ->
+                c.createStatement().use { q ->
+                    q.executeQuery(
+                            "SELECT effective_score FROM leaderboard_submit_idempotency WHERE idempotency_key = 'same-value'"
+                        )
+                        .use {
+                            check(it.next())
+                            it.getLong(1)
+                        }
+                }
+            },
+        )
+        assertEquals(
+            1.0,
+            registry
+                .counter("leaderboard.consumer.messages", "outcome", "revision_advanced")
+                .count(),
+        )
+        assertEquals(
+            0.0,
+            registry.counter("leaderboard.consumer.messages", "outcome", "applied").count(),
+        )
+        assertEquals(
+            1.0,
+            registry.counter("leaderboard.consumer.messages", "outcome", "deduplicated").count(),
+        )
+
+        repo.submitScore("duel", "s0", player, 42, SubmitMode.REPLACE, "legacy")
+        assertEquals(listOf(tied, player), repo.getTop("duel", "s0", 2).map { it.playerId })
+    }
+
     @Test
     fun `a failed older replace redelivered after a newer write cannot roll the board back`() {
         val player = UUID.randomUUID()
         val http = LeaderboardResource(repo, topLimitCap = 1000, reads = rankingReads(repo))
         var failOlder = true
         val racing =
-            object : LeaderboardRepository by repo {
-                override fun activeSeason(boardId: String): String {
-                    if (failOlder) {
-                        failOlder = false
-                        val newer =
-                            SubmitScoreRequest(
-                                player.toString(),
-                                210,
-                                "REPLACE",
-                                idempotencyKey = "new",
-                                revision = 2,
-                            )
-                        http.submitScore(boardId, newer)
-                        check(score(boardId, player) == 210L)
-                        throw IllegalStateException("earlier score transaction interrupted")
-                    }
-                    return repo.activeSeason(boardId)
+            beforeSql("INSERT INTO leaderboard_score_revisions") {
+                if (failOlder) {
+                    failOlder = false
+                    val newer =
+                        SubmitScoreRequest(
+                            player.toString(),
+                            210,
+                            "REPLACE",
+                            idempotencyKey = "new",
+                            revision = 2,
+                        )
+                    http.submitScore("duel", newer)
+                    check(score("duel", player) == 210L)
+                    throw IllegalStateException("earlier score transaction interrupted")
                 }
             }
         publish("duel", player, 450, "REPLACE", "old", "old", revision = 1)
@@ -155,6 +269,10 @@ class ScoreStreamIT {
         assertEquals(
             1.0,
             registry.counter("leaderboard.consumer.messages", "outcome", "retry").count(),
+        )
+        assertEquals(
+            1.0,
+            registry.counter("leaderboard.consumer.messages", "outcome", "deduplicated").count(),
         )
         assertEquals(210L, score("duel", player), "the redelivery must preserve the newer score")
     }
@@ -262,11 +380,8 @@ class ScoreStreamIT {
         val player = UUID.randomUUID()
         var failuresLeft = 2
         val flaky =
-            object : LeaderboardRepository by repo {
-                override fun activeSeason(boardId: String): String {
-                    if (failuresLeft-- > 0) throw IllegalStateException("database unreachable")
-                    return repo.activeSeason(boardId)
-                }
+            beforeSql("INSERT INTO leaderboard_submit_idempotency") {
+                if (failuresLeft-- > 0) throw IllegalStateException("database unreachable")
             }
         publish("duel", player, 42, "REPLACE", "m2:$player", "m2:$player")
 

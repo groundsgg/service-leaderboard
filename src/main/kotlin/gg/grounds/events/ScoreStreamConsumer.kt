@@ -1,5 +1,6 @@
 package gg.grounds.events
 
+import gg.grounds.domain.SubmitEffect
 import gg.grounds.rest.InvalidRequestException
 import gg.grounds.rest.LeaderboardResource
 import gg.grounds.rest.SubmitScoreRequest
@@ -21,7 +22,7 @@ import tools.jackson.databind.ObjectMapper
  * Applies score submissions from the LEADERBOARD_SCORES stream.
  *
  * A message is the HTTP submit body (`SubmitScoreRequest`) on `leaderboard.score.submitted.<board>`
- * and goes through the very same [LeaderboardResource.submitScore] the HTTP API uses, so both
+ * and goes through the very same [LeaderboardResource.applyScore] the HTTP API uses, so both
  * transports agree on validation, season resolution and idempotency.
  *
  * Delivery is at-least-once, so every message must carry an idempotency key: a redelivery (a crash
@@ -53,6 +54,7 @@ constructor(
 
     enum class Outcome {
         APPLIED,
+        REVISION_ADVANCED,
         DEDUPLICATED,
         INVALID,
         RETRY,
@@ -123,6 +125,7 @@ constructor(
             }
         when (outcome) {
             Outcome.APPLIED,
+            Outcome.REVISION_ADVANCED,
             Outcome.DEDUPLICATED -> message.ack()
             Outcome.INVALID -> message.term()
             Outcome.RETRY -> message.nakWithDelay(retryDelay)
@@ -158,8 +161,11 @@ constructor(
             return Outcome.INVALID
         }
         return try {
-            val response = resource.submitScore(boardId, request)
-            if (response.deduplicated) Outcome.DEDUPLICATED else Outcome.APPLIED
+            when (resource.applyScore(boardId, request).effect) {
+                SubmitEffect.APPLIED -> Outcome.APPLIED
+                SubmitEffect.REVISION_ADVANCED -> Outcome.REVISION_ADVANCED
+                SubmitEffect.DEDUPLICATED -> Outcome.DEDUPLICATED
+            }
         } catch (error: InvalidRequestException) {
             LOG.errorf("Discarding an invalid score (subject=%s): %s", subject, error.message)
             Outcome.INVALID
