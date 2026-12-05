@@ -7,6 +7,7 @@ import gg.grounds.domain.PlayerRank
 import gg.grounds.domain.SeasonResetResult
 import gg.grounds.domain.SubmitMode
 import gg.grounds.domain.SubmitOutcome
+import gg.grounds.domain.TableEntry
 import gg.grounds.domain.TopEntry
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
@@ -83,7 +84,7 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
                     SELECT player_id, score, last_updated
                     FROM leaderboard_entries
                     WHERE board_id = ? AND season_id = ?
-                    ORDER BY score DESC, last_updated ASC
+                    ORDER BY score DESC, last_updated ASC, player_id ASC
                     LIMIT ?
                     """
                         .trimIndent()
@@ -106,6 +107,65 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
                             )
                         }
                         out
+                    }
+                }
+        }
+
+    override fun getTable(
+        boardId: String,
+        seasonId: String,
+        metrics: List<String>,
+        limit: Int,
+    ): List<TableEntry> =
+        dataSource.connection.use { c ->
+            c.prepareStatement(
+                    """
+                    WITH top AS (
+                        SELECT player_id, score,
+                               ROW_NUMBER() OVER (ORDER BY score DESC, last_updated ASC, player_id ASC) AS rank
+                        FROM leaderboard_entries
+                        WHERE board_id = ? AND season_id = ?
+                        ORDER BY score DESC, last_updated ASC, player_id ASC
+                        LIMIT ?
+                    )
+                    SELECT t.player_id, t.score, t.rank, m.board_id AS metric, e.score AS metric_score
+                    FROM top t CROSS JOIN unnest(?::text[]) m(board_id)
+                    LEFT JOIN leaderboard_entries e
+                      ON e.player_id = t.player_id AND e.board_id = m.board_id AND e.season_id = ?
+                    ORDER BY t.rank, m.board_id
+                    """
+                        .trimIndent()
+                )
+                .use { ps ->
+                    val metricArray = c.createArrayOf("text", metrics.toTypedArray())
+                    try {
+                        ps.setString(1, boardId)
+                        ps.setString(2, seasonId)
+                        ps.setInt(3, limit)
+                        ps.setArray(4, metricArray)
+                        ps.setString(5, seasonId)
+                        ps.executeQuery().use { rs ->
+                            val rows = linkedMapOf<UUID, TableEntry>()
+                            val values = mutableMapOf<UUID, MutableMap<String, Long?>>()
+                            while (rs.next()) {
+                                val id = rs.getObject("player_id", UUID::class.java)
+                                val metricsForPlayer = values.getOrPut(id) { linkedMapOf() }
+                                rows.getOrPut(id) {
+                                    TableEntry(
+                                        rs.getInt("rank"),
+                                        id,
+                                        rs.getLong("score"),
+                                        metricsForPlayer,
+                                    )
+                                }
+                                val value = rs.getLong("metric_score")
+                                val metricValue = if (rs.wasNull()) null else value
+                                metricsForPlayer[rs.getString("metric")] = metricValue
+                            }
+                            rows.values.toList()
+                        }
+                    } finally {
+                        metricArray.free()
                     }
                 }
         }
