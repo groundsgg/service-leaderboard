@@ -58,7 +58,7 @@ dependencies {
     implementation("io.quarkus:quarkus-smallrye-openapi")
     // Kotlin data classes as request bodies: without this module Jackson cannot
     // see constructor parameter names, so every field arrives null.
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin")
+    implementation("tools.jackson.module:jackson-module-kotlin")
     implementation("io.quarkus:quarkus-jdbc-postgresql")
     implementation("io.quarkus:quarkus-flyway")
     implementation("io.quarkus:quarkus-kotlin")
@@ -76,8 +76,8 @@ dependencies {
     implementation("io.nats:jnats:2.27.0")
     implementation("io.quarkus:quarkus-scheduler")
 
-    testImplementation("io.quarkus:quarkus-junit5")
-    testImplementation("io.quarkus:quarkus-junit5-mockito")
+    testImplementation("io.quarkus:quarkus-junit")
+    testImplementation("io.quarkus:quarkus-junit-mockito")
     testImplementation("io.rest-assured:rest-assured")
     testImplementation("org.mockito.kotlin:mockito-kotlin:6.4.0")
     testImplementation("org.testcontainers:testcontainers-postgresql")
