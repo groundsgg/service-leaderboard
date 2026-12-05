@@ -3,6 +3,7 @@ package gg.grounds.rest
 import gg.grounds.auth.AuthGuard
 import gg.grounds.domain.LeaderboardRepository
 import gg.grounds.domain.SubmitMode
+import gg.grounds.reads.LeaderboardReads
 import jakarta.inject.Inject
 import jakarta.ws.rs.Consumes
 import jakarta.ws.rs.DefaultValue
@@ -15,7 +16,6 @@ import jakarta.ws.rs.QueryParam
 import jakarta.ws.rs.core.Context
 import jakarta.ws.rs.core.MediaType
 import jakarta.ws.rs.core.SecurityContext
-import java.time.Instant
 import java.util.UUID
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.eclipse.microprofile.openapi.annotations.Operation
@@ -38,6 +38,7 @@ class LeaderboardResource
 constructor(
     private val repo: LeaderboardRepository,
     @param:ConfigProperty(name = "grounds.leaderboard.top.limit-cap") private val topLimitCap: Int,
+    private val reads: LeaderboardReads,
 ) {
 
     @POST
@@ -96,19 +97,9 @@ constructor(
         @QueryParam("seasonId") seasonId: String?,
     ): TopResponse {
         val board = requireBoardId(boardId)
-        val season = seasonId?.takeIf { it.isNotBlank() } ?: repo.activeSeason(board)
+        val season = seasonId?.takeIf { it.isNotBlank() }
         val capped = (if (limit <= 0) DEFAULT_TOP_LIMIT else limit).coerceAtMost(topLimitCap)
-
-        val entries =
-            repo.getTop(board, season, capped).map {
-                LeaderboardEntryResponse(
-                    rank = it.rank,
-                    playerId = it.playerId.toString(),
-                    score = it.score,
-                    lastUpdated = Instant.ofEpochMilli(it.lastUpdatedEpochMs).toString(),
-                )
-            }
-        return TopResponse(entries = entries, seasonId = season)
+        return reads.top(board, season, capped)
     }
 
     @GET
@@ -132,19 +123,12 @@ constructor(
         if (metrics.size > 4) throw InvalidRequestException("At most four metrics are allowed.")
         val selected = (listOf(board) + metrics.map(::requireBoardId)).distinct()
         if (selected.size > 4) throw InvalidRequestException("At most four metrics are allowed.")
-        val season = seasonId?.takeIf { it.isNotBlank() } ?: repo.activeSeason(board)
-        if (!season.matches(Regex("[A-Za-z0-9._-]{1,128}")))
+        val season = seasonId?.takeIf { it.isNotBlank() }
+        if (season != null && !season.matches(Regex("[A-Za-z0-9._-]{1,128}")))
             throw InvalidRequestException("Not a season id.")
         val capped =
             (if (limit <= 0) DEFAULT_TOP_LIMIT else limit).coerceAtMost(minOf(topLimitCap, 100))
-        return TableResponse(
-            board,
-            season,
-            selected,
-            repo.getTable(board, season, selected, capped).map {
-                TableEntryResponse(it.rank, it.playerId.toString(), it.score, it.values)
-            },
-        )
+        return reads.table(board, season, selected, capped)
     }
 
     @GET
@@ -200,6 +184,7 @@ constructor(
         val opening = requireNonBlank(body.newSeasonId, "newSeasonId")
 
         val result = repo.seasonReset(board, closing, opening)
+        if (result.closed) reads.invalidate()
         return SeasonResetResponse(closed = result.closed, archivedEntries = result.archivedEntries)
     }
 

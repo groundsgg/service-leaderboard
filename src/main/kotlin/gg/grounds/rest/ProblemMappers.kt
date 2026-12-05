@@ -1,5 +1,6 @@
 package gg.grounds.rest
 
+import gg.grounds.reads.ReadUnavailableException
 import jakarta.ws.rs.core.Response
 import jakarta.ws.rs.ext.ExceptionMapper
 import jakarta.ws.rs.ext.Provider
@@ -42,3 +43,18 @@ internal fun problem(status: Int, title: String, detail: String?, code: String):
         .type(ProblemDetails.PROBLEM_JSON)
         .entity(ProblemDetails(title = title, status = status, detail = detail, code = code))
         .build()
+
+@Provider
+class ReadUnavailableMapper : ExceptionMapper<ReadUnavailableException> {
+    override fun toResponse(exception: ReadUnavailableException): Response =
+        Response.fromResponse(
+                problem(
+                    503,
+                    "Service unavailable",
+                    "Leaderboard data is temporarily unavailable. Retry shortly.",
+                    "leaderboard_unavailable",
+                )
+            )
+            .header("Retry-After", "5")
+            .build()
+}

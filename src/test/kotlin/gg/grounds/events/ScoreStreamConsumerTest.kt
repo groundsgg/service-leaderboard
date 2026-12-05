@@ -4,6 +4,7 @@ import gg.grounds.domain.LeaderboardRepository
 import gg.grounds.domain.SubmitMode
 import gg.grounds.domain.SubmitOutcome
 import gg.grounds.rest.LeaderboardResource
+import gg.grounds.support.rankingReads
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import java.sql.SQLException
 import java.time.Duration
@@ -29,7 +30,7 @@ class ScoreStreamConsumerTest {
     private val consumer =
         ScoreStreamConsumer(
             nats = NatsConnector("nats://unused:4222"),
-            resource = LeaderboardResource(repo, topLimitCap = 1000),
+            resource = LeaderboardResource(repo, topLimitCap = 1000, reads = rankingReads(repo)),
             json = jacksonObjectMapper(),
             registry = SimpleMeterRegistry(),
             enabled = true,
