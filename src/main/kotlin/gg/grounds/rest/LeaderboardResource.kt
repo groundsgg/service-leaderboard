@@ -112,6 +112,42 @@ constructor(
     }
 
     @GET
+    @Path("/table")
+    @Operation(summary = "Read a ranked table with complete comparison metrics")
+    @APIResponse(
+        responseCode = "200",
+        description = "Primary ranking with same-season scores, null when no score exists.",
+    )
+    @APIResponse(
+        responseCode = "400",
+        description = "Invalid board, season or more than four metrics.",
+    )
+    fun table(
+        @PathParam("boardId") boardId: String?,
+        @QueryParam("limit") @DefaultValue("100") limit: Int,
+        @QueryParam("seasonId") seasonId: String?,
+        @QueryParam("metric") metrics: List<String>,
+    ): TableResponse {
+        val board = requireBoardId(boardId)
+        if (metrics.size > 4) throw InvalidRequestException("At most four metrics are allowed.")
+        val selected = (listOf(board) + metrics.map(::requireBoardId)).distinct()
+        if (selected.size > 4) throw InvalidRequestException("At most four metrics are allowed.")
+        val season = seasonId?.takeIf { it.isNotBlank() } ?: repo.activeSeason(board)
+        if (!season.matches(Regex("[A-Za-z0-9._-]{1,128}")))
+            throw InvalidRequestException("Not a season id.")
+        val capped =
+            (if (limit <= 0) DEFAULT_TOP_LIMIT else limit).coerceAtMost(minOf(topLimitCap, 100))
+        return TableResponse(
+            board,
+            season,
+            selected,
+            repo.getTable(board, season, selected, capped).map {
+                TableEntryResponse(it.rank, it.playerId.toString(), it.score, it.values)
+            },
+        )
+    }
+
+    @GET
     @Path("/players/{playerId}")
     @Operation(
         summary = "Read one player's standing",

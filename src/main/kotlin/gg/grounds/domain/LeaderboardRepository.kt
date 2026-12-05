@@ -35,6 +35,14 @@ interface LeaderboardRepository {
      */
     fun getTop(boardId: String, seasonId: String, limit: Int): List<TopEntry>
 
+    /** Primary top rows and complete same-season comparison scores in one database snapshot. */
+    fun getTable(
+        boardId: String,
+        seasonId: String,
+        metrics: List<String>,
+        limit: Int,
+    ): List<TableEntry>
+
     /**
      * Single-player rank + score on a board. Null when the player has no entry for that (board,
      * season).
@@ -77,3 +85,10 @@ data class PlayerBoard(val boardId: String, val seasonId: String, val rank: Int,
 data class BoardSummary(val boardId: String, val seasonId: String, val players: Int)
 
 data class SeasonResetResult(val closed: Boolean, val archivedEntries: Int)
+
+data class TableEntry(
+    val rank: Int,
+    val playerId: UUID,
+    val score: Long,
+    val values: Map<String, Long?>,
+)

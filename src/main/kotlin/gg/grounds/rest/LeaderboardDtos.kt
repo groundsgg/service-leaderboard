@@ -129,3 +129,22 @@ data class BoardSummaryResponse(
 data class BoardsResponse(
     @get:Schema(description = "Sorted by board id.") val boards: List<BoardSummaryResponse>
 )
+
+@Schema(name = "LeaderboardTable")
+data class TableResponse(
+    val boardId: String,
+    val seasonId: String,
+    val metrics: List<String>,
+    val entries: List<TableEntryResponse>,
+)
+
+@Schema(name = "LeaderboardTableEntry")
+data class TableEntryResponse(
+    val rank: Int,
+    val playerId: String,
+    val score: Long,
+    @get:Schema(
+        description = "Exact same-season scores, including zero; null means no stored score."
+    )
+    val values: Map<String, Long?>,
+)
