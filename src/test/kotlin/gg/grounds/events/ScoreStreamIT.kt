@@ -12,6 +12,10 @@ import gg.grounds.support.rankingReads
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import io.nats.client.Connection
 import io.nats.client.Nats
+import io.nats.client.api.AckPolicy
+import io.nats.client.api.ConsumerConfiguration
+import io.nats.client.api.DiscardPolicy
+import io.nats.client.api.RetentionPolicy
 import io.nats.client.api.StorageType
 import io.nats.client.api.StreamConfiguration
 import io.nats.client.impl.Headers
@@ -38,7 +42,8 @@ class ScoreStreamIT {
     private lateinit var dataSource: DataSource
     private lateinit var repo: LeaderboardRepository
     private lateinit var nats: Connection
-    private val stream = "LEADERBOARD_SCORES_${UUID.randomUUID().toString().take(8).uppercase()}"
+    private val stream = "SCORE_DELIVERY_TEST_${UUID.randomUUID().toString().take(8)}"
+    private val legacyStream = "SCORE_LEGACY_TEST_${UUID.randomUUID().toString().take(8)}"
     private val registry = SimpleMeterRegistry()
 
     @BeforeEach
@@ -52,8 +57,11 @@ class ScoreStreamIT {
             .addStream(
                 StreamConfiguration.builder()
                     .name(stream)
-                    .subjects(ScoreStreamConsumer.SUBJECT)
-                    .storageType(StorageType.Memory)
+                    .subjects(ScoreDeliveryStream.SUBJECT)
+                    .retentionPolicy(RetentionPolicy.WorkQueue)
+                    .discardPolicy(DiscardPolicy.New)
+                    .storageType(StorageType.File)
+                    .maxBytes(128 * 1024 * 1024L)
                     .build()
             )
     }
@@ -83,6 +91,7 @@ class ScoreStreamIT {
             durable = "leaderboard-writer",
             batchSize = 50,
             retryDelay = retryDelay,
+            legacyStream = legacyStream,
         )
 
     private fun publish(
@@ -92,7 +101,8 @@ class ScoreStreamIT {
         mode: String,
         key: String?,
         msgId: String,
-        revision: Long? = null,
+        revision: Long? = 1,
+        prefix: String = ScoreDeliveryStream.PREFIX,
     ) {
         val body =
             jacksonObjectMapper()
@@ -105,13 +115,7 @@ class ScoreStreamIT {
                         revision = revision,
                     )
                 )
-        nats
-            .jetStream()
-            .publish(
-                "leaderboard.score.submitted.$board",
-                Headers().add("Nats-Msg-Id", msgId),
-                body,
-            )
+        nats.jetStream().publish("$prefix$board", Headers().add("Nats-Msg-Id", msgId), body)
     }
 
     private fun score(board: String, player: UUID): Long? =
@@ -345,6 +349,120 @@ class ScoreStreamIT {
     }
 
     @Test
+    fun `headers only durable at first bind preserves work until repaired`() =
+        assertHeadersOnlyRecovery(false)
+
+    @Test
+    fun `headers only durable after binding preserves work until repaired`() =
+        assertHeadersOnlyRecovery(true)
+
+    @Test
+    fun `headers only change between pulls retains the stripped delivery`() {
+        val first = UUID.randomUUID()
+        val second = UUID.randomUUID()
+        var changePending = true
+        val changing =
+            beforeSql("INSERT INTO leaderboard_score_revisions") {
+                if (changePending) {
+                    changePending = false
+                    configureHeadersOnly(true)
+                }
+            }
+        val worker = consumer(changing, Duration.ofSeconds(2))
+        publish("headers", first, 17, "REPLACE", "first", "first")
+        publish("headers", second, 42, "REPLACE", "second", "second")
+        assertEquals(2, worker.drain())
+        assertEquals(17L, score("headers", first))
+        assertEquals(null, score("headers", second))
+        assertEquals(1L, nats.jetStreamManagement().getStreamInfo(stream).streamState.msgCount)
+        assertEquals(
+            0.0,
+            registry.counter("leaderboard.consumer.messages", "outcome", "invalid").count(),
+        )
+        assertEquals(
+            1.0,
+            registry.counter("leaderboard.consumer.messages", "outcome", "retry").count(),
+        )
+        configureHeadersOnly(false)
+        val deadline = System.nanoTime() + Duration.ofSeconds(10).toNanos()
+        while (score("headers", second) == null && System.nanoTime() < deadline) worker.drain()
+        assertEquals(42L, score("headers", second))
+        assertEquals(0L, nats.jetStreamManagement().getStreamInfo(stream).streamState.msgCount)
+    }
+
+    private fun configureHeadersOnly(enabled: Boolean) {
+        nats
+            .jetStreamManagement()
+            .addOrUpdateConsumer(
+                stream,
+                ConsumerConfiguration.builder()
+                    .durable("leaderboard-writer")
+                    .filterSubject(ScoreDeliveryStream.SUBJECT)
+                    .ackPolicy(AckPolicy.Explicit)
+                    .ackWait(Duration.ofSeconds(30))
+                    .maxAckPending(1)
+                    .maxDeliver(-1)
+                    .headersOnly(enabled)
+                    .build(),
+            )
+    }
+
+    private fun assertHeadersOnlyRecovery(previouslyBound: Boolean) {
+        val worker = consumer()
+        if (previouslyBound) assertEquals(0, worker.drain())
+        configureHeadersOnly(true)
+        val players = List(2) { UUID.randomUUID() }
+        players.forEachIndexed { index, player ->
+            publish("headers", player, 50L + index, "REPLACE", "key-$index", "id-$index")
+        }
+        assertEquals(2L, nats.jetStreamManagement().getStreamInfo(stream).streamState.msgCount)
+        assertEquals(0, worker.drain())
+        assertEquals(2L, nats.jetStreamManagement().getStreamInfo(stream).streamState.msgCount)
+        val info = nats.jetStreamManagement().getConsumerInfo(stream, "leaderboard-writer")
+        assertEquals(2L, info.numPending)
+        assertEquals(0L, info.numAckPending)
+        players.forEach { assertEquals(null, score("headers", it)) }
+        assertEquals(
+            0.0,
+            registry.counter("leaderboard.consumer.messages", "outcome", "invalid").count(),
+        )
+        configureHeadersOnly(false)
+        assertEquals(2, worker.drain())
+        players.forEachIndexed { index, player ->
+            assertEquals(50L + index, score("headers", player))
+        }
+        assertEquals(0L, nats.jetStreamManagement().getStreamInfo(stream).streamState.msgCount)
+    }
+
+    @Test
+    fun `a finite delivery cutoff or an unsafe stream never consumes a score`() {
+        val js = nats.jetStreamManagement()
+        val config = js.getStreamInfo(stream).configuration
+        val worker = consumer()
+        assertEquals(0, worker.drain()) // Bind the durable before its settings change.
+        val player = UUID.randomUUID()
+        publish("duel", player, 50, "REPLACE", "one", "one")
+        js.updateStream(StreamConfiguration.builder(config).maxAge(Duration.ofDays(1)).build())
+        assertEquals(0, worker.drain())
+        js.updateStream(config)
+        js.addOrUpdateConsumer(
+            stream,
+            io.nats.client.api.ConsumerConfiguration.builder()
+                .durable("leaderboard-writer")
+                .filterSubject(ScoreDeliveryStream.SUBJECT)
+                .ackPolicy(io.nats.client.api.AckPolicy.Explicit)
+                .maxAckPending(1)
+                .ackWait(Duration.ofSeconds(30))
+                .maxDeliver(1)
+                .build(),
+        )
+        assertEquals(0, consumer().drain())
+        assertEquals(0, worker.drain())
+        assertEquals(null, score("duel", player))
+        assertEquals(1L, js.getStreamInfo(stream).streamState.msgCount)
+    }
+
+    @Test
     fun `scores published while no consumer runs are buffered and drained later`() {
         val players = List(3) { UUID.randomUUID() }
         players.forEachIndexed { i, p -> publish("duel", p, 100L + i, "REPLACE", "m1:$p", "m1:$p") }
@@ -359,14 +477,43 @@ class ScoreStreamIT {
         val player = UUID.randomUUID()
         // Two different message ids, so the stream keeps both: this is the redelivery the
         // stream's own deduplication cannot catch (a publish retried after its window).
-        publish("wins", player, 1, "ACCUMULATE", "m7:$player", "a")
-        publish("wins", player, 1, "ACCUMULATE", "m7:$player", "b")
-
-        drainUntilIdle(consumer())
+        val legacy = legacyStream
+        val prefix = "leaderboard.score.submitted."
+        val js = nats.jetStreamManagement()
+        js.addStream(StreamConfiguration.builder().name(legacy).subjects("${prefix}>").build())
+        try {
+            publish(
+                "wins",
+                player,
+                1,
+                "ACCUMULATE",
+                "m7:$player",
+                "a",
+                revision = null,
+                prefix = prefix,
+            )
+            publish(
+                "wins",
+                player,
+                1,
+                "ACCUMULATE",
+                "m7:$player",
+                "b",
+                revision = null,
+                prefix = prefix,
+            )
+            publish("duel", player, 83, "REPLACE", "rating", "rated", revision = 2)
+            val worker = consumer()
+            drainUntilIdle(worker)
+            assertEquals(83L, score("duel", player))
+            assertEquals(2, worker.drainLegacy())
+        } finally {
+            js.deleteStream(legacy)
+        }
 
         assertEquals(1L, score("wins", player))
         assertEquals(
-            1.0,
+            2.0,
             registry.counter("leaderboard.consumer.messages", "outcome", "applied").count(),
         )
         assertEquals(
