@@ -10,6 +10,7 @@ import io.nats.client.Message
 import io.nats.client.PullSubscribeOptions
 import io.nats.client.api.AckPolicy
 import io.nats.client.api.ConsumerConfiguration
+import io.nats.client.support.NatsJetStreamConstants.MSG_SIZE_HDR
 import io.quarkus.scheduler.Scheduled
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
@@ -132,7 +133,8 @@ constructor(
                     .consumerConfiguration
             check(
                 lane.legacy ||
-                    (config.ackPolicy == AckPolicy.Explicit &&
+                    (!config.isHeadersOnly &&
+                        config.ackPolicy == AckPolicy.Explicit &&
                         config.maxDeliver == -1L &&
                         config.maxAckPending == 1L &&
                         config.filterSubjects == listOf(lane.subjectFilter))
@@ -161,7 +163,20 @@ constructor(
     private fun process(lane: Lane, message: Message) {
         val outcome =
             try {
-                handle(lane, message.subject, message.data)
+                // A durable can change between the metadata check and a pull in the same batch.
+                // JetStream preserves the original byte count when it omits the body.
+                if (
+                    message.data.isEmpty() &&
+                        (message.headers?.getFirst(MSG_SIZE_HDR)?.toLongOrNull() ?: 0L) > 0
+                ) {
+                    LOG.warnf(
+                        "Score delivery deferred (stream=%s, reason=body_omitted)",
+                        lane.stream,
+                    )
+                    Outcome.RETRY
+                } else {
+                    handle(lane, message.subject, message.data)
+                }
             } catch (error: Exception) {
                 LOG.warnf(
                     error,
@@ -248,6 +263,7 @@ constructor(
                     .durable(durable)
                     .configuration(
                         ConsumerConfiguration.builder()
+                            .headersOnly(false)
                             .ackPolicy(AckPolicy.Explicit)
                             .ackWait(ACK_WAIT)
                             .maxAckPending(1)
