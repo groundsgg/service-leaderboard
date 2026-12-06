@@ -28,15 +28,20 @@ plugin-match 0.7.0 had moved to REST; the rules it wrapped always lived in
 ## Score stream
 
 Submissions nobody waits on (service-match's rated results) can also arrive on
-the `LEADERBOARD_SCORES` JetStream stream as `leaderboard.score.submitted.<boardId>`,
+the `LEADERBOARD_SCORE_DELIVERIES` work queue as `leaderboard.score.delivery.<boardId>`,
 with the same JSON body as `POST /v1/leaderboards/{boardId}/scores`. The
 `leaderboard-writer` durable applies them through the same code path, one at a
 time and in order. Every message must carry an `idempotencyKey`; redeliveries
 deduplicate in the database. Off unless `LEADERBOARD_CONSUMER_ENABLED=true`; the
 stream and the NATS user (credentials in `NATS_URL`) come from grounds-pulumi.
+The queue requires revisioned REPLACE submissions. The durable acknowledges
+a valid delivery after its database transaction commits. The same worker also polls
+`leaderboard.score.submitted.>` on the original `LEADERBOARD_SCORES` durable
+for tournament wins and migration drain. Each queue has its own bounded poll.
+Selecting `LEADERBOARD_CONSUMER_STREAM=LEADERBOARD_SCORES` runs only the legacy drain.
 
 Idempotency keys are remembered for `LEADERBOARD_IDEMPOTENCY_WINDOW` (8 days,
-longer than the stream keeps messages) once `LEADERBOARD_IDEMPOTENCY_PRUNE_ENABLED=true`;
+longer than the legacy stream keeps messages) once `LEADERBOARD_IDEMPOTENCY_PRUNE_ENABLED=true`;
 until then they are kept forever.
 
 ## Development
@@ -50,7 +55,7 @@ Run in dev mode with live reload:
 Auth is on by default and validates the caller's projected ServiceAccount token
 against the cluster JWKS. Locally there is no such token — set
 `GROUNDS_AUTH_ENABLED=false`. Note that this lets every caller through as
-`local-development`, which is deliberately *not* an admin subject, so season
+`local-development`, which is deliberately _not_ an admin subject, so season
 resets stay refused.
 
 Run in dev mode with live reload using DevSpace in a Kubernetes cluster (Initial build may take some time):

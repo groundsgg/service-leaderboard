@@ -19,11 +19,12 @@ import org.jboss.logging.Logger
 import tools.jackson.databind.ObjectMapper
 
 /**
- * Applies score submissions from the LEADERBOARD_SCORES stream.
+ * Applies score submissions from the match score delivery work queue or the configured legacy
+ * stream.
  *
- * A message is the HTTP submit body (`SubmitScoreRequest`) on `leaderboard.score.submitted.<board>`
- * and goes through the very same [LeaderboardResource.applyScore] the HTTP API uses, so both
- * transports agree on validation, season resolution and idempotency.
+ * A message is the HTTP submit body (`SubmitScoreRequest`) on the stream's board subject and goes
+ * through the very same [LeaderboardResource.applyScore] the HTTP API uses, so both transports
+ * agree on validation, season resolution and idempotency.
  *
  * Delivery is at-least-once, so every message must carry an idempotency key: a redelivery (a crash
  * between commit and ack, a duplicate publish) then deduplicates in the database instead of
@@ -50,6 +51,11 @@ constructor(
     private val batchSize: Int,
     @param:ConfigProperty(name = "grounds.leaderboard.consumer.retry-delay")
     private val retryDelay: Duration,
+    @param:ConfigProperty(
+        name = "grounds.leaderboard.consumer.legacy-stream",
+        defaultValue = LEGACY_STREAM,
+    )
+    private val legacyStream: String = LEGACY_STREAM,
 ) {
 
     enum class Outcome {
@@ -60,7 +66,14 @@ constructor(
         RETRY,
     }
 
-    @Volatile private var subscription: JetStreamSubscription? = null
+    private class Lane(val stream: String, val legacy: Boolean) {
+        val prefix = if (legacy) "leaderboard.score.submitted." else ScoreDeliveryStream.PREFIX
+        val subjectFilter = "${prefix}>"
+        @Volatile var subscription: JetStreamSubscription? = null
+    }
+
+    private val primary = Lane(stream, stream == legacyStream)
+    private val legacy = Lane(legacyStream, true)
 
     @Scheduled(
         every = "{grounds.leaderboard.consumer.poll-interval}",
@@ -71,50 +84,84 @@ constructor(
         drain()
     }
 
-    /** Processes up to one batch; returns how many messages were handled. */
-    fun drain(): Int {
-        val sub = subscription() ?: return 0
+    // Tournament wins still use the original stream. Separate bounded scheduler invocations
+    // let either durable make progress when its counterpart is unavailable or continuously busy.
+    @Scheduled(
+        every = "{grounds.leaderboard.consumer.poll-interval}",
+        concurrentExecution = Scheduled.ConcurrentExecution.SKIP,
+    )
+    fun pollLegacy() {
+        if (enabled && !primary.legacy) drainLegacy()
+    }
+
+    fun drainLegacy(): Int = drain(legacy)
+
+    fun drain(): Int = drain(primary)
+
+    private fun drain(lane: Lane): Int {
+        val sub = subscription(lane) ?: return 0
         var handled = 0
         while (handled < batchSize) {
             val message =
                 try {
                     sub.fetch(1, FETCH_TIMEOUT).firstOrNull()
                 } catch (error: Exception) {
-                    LOG.warnf(error, "Fetch failed on %s, resubscribing", stream)
-                    subscription = null
+                    LOG.warnf(
+                        error,
+                        "Score fetch failed (stream=%s, durable=%s)",
+                        lane.stream,
+                        durable,
+                    )
+                    discardSubscription(lane)
                     return handled
                 } ?: break
-            process(message)
+            process(lane, message)
             handled++
         }
-        if (handled == 0) verifyConsumer()
+        if (handled == 0 && lane.legacy) verifyConsumer(lane)
         return handled
     }
 
-    /**
-     * An idle poll checks the durable still exists. A pull from a consumer that was deleted (the
-     * stream recreated, an operator's `nats consumer rm`) just returns nothing, so without this the
-     * consumer would sit idle forever while scores pile up.
-     */
-    private fun verifyConsumer() {
-        try {
-            // Asked of the server, not of the subscription, which may answer from its cache.
-            checkNotNull(nats.connection()).jetStreamManagement().getConsumerInfo(stream, durable)
+    /** Check the server's current durable before reusing a work-queue subscription. */
+    private fun verifyConsumer(lane: Lane): Boolean {
+        return try {
+            val config =
+                checkNotNull(nats.connection())
+                    .jetStreamManagement()
+                    .getConsumerInfo(lane.stream, durable)
+                    .consumerConfiguration
+            check(
+                lane.legacy ||
+                    (config.ackPolicy == AckPolicy.Explicit &&
+                        config.maxDeliver == -1L &&
+                        config.maxAckPending == 1L &&
+                        config.filterSubjects == listOf(lane.subjectFilter))
+            ) {
+                "Incompatible score delivery consumer"
+            }
+            true
         } catch (error: Exception) {
             LOG.warnf(
-                "Consumer %s on %s is gone, resubscribing: %s",
+                error,
+                "Score durable unavailable (stream=%s, durable=%s)",
+                lane.stream,
                 durable,
-                stream,
-                error.message,
             )
-            subscription = null
+            discardSubscription(lane)
+            false
         }
     }
 
-    private fun process(message: Message) {
+    private fun discardSubscription(lane: Lane) {
+        val old = lane.subscription
+        lane.subscription = null
+        if (old != null && old.isActive) old.unsubscribe()
+    }
+
+    private fun process(lane: Lane, message: Message) {
         val outcome =
             try {
-                handle(message.subject, message.data)
+                handle(lane, message.subject, message.data)
             } catch (error: Exception) {
                 LOG.warnf(
                     error,
@@ -139,9 +186,11 @@ constructor(
      * Applies one message. Throws on a transient failure (the caller redelivers); returns
      * [Outcome.INVALID] for anything a redelivery could not fix.
      */
-    fun handle(subject: String, data: ByteArray): Outcome {
-        val boardId = subject.removePrefix(SUBJECT_PREFIX)
-        if (!subject.startsWith(SUBJECT_PREFIX) || boardId.isEmpty()) {
+    fun handle(subject: String, data: ByteArray): Outcome = handle(primary, subject, data)
+
+    private fun handle(lane: Lane, subject: String, data: ByteArray): Outcome {
+        val boardId = subject.removePrefix(lane.prefix)
+        if (!subject.startsWith(lane.prefix) || boardId.isEmpty()) {
             LOG.errorf("Discarding a score on an unexpected subject (subject=%s)", subject)
             return Outcome.INVALID
         }
@@ -156,6 +205,10 @@ constructor(
                 )
                 return Outcome.INVALID
             }
+        if (!lane.legacy && request.revision == null) {
+            LOG.errorf("Score delivery rejected (stream=%s, reason=missing_revision)", stream)
+            return Outcome.INVALID
+        }
         if (request.idempotencyKey.isNullOrBlank()) {
             LOG.errorf("Discarding a score without an idempotency key (subject=%s)", subject)
             return Outcome.INVALID
@@ -172,12 +225,23 @@ constructor(
         }
     }
 
-    private fun subscription(): JetStreamSubscription? {
-        subscription?.let {
-            return it
-        }
+    private fun subscription(lane: Lane): JetStreamSubscription? {
+        val stream = lane.stream
         val connection = nats.connection() ?: return null
         return try {
+            if (!lane.legacy) {
+                check(
+                    ScoreDeliveryStream.accepts(
+                        connection.jetStreamManagement().getStreamInfo(stream).configuration,
+                        stream,
+                    )
+                ) {
+                    "Incompatible score delivery stream"
+                }
+            }
+            lane.subscription?.let {
+                return if (lane.legacy || verifyConsumer(lane)) it else null
+            }
             val options =
                 PullSubscribeOptions.builder()
                     .stream(stream)
@@ -187,24 +251,29 @@ constructor(
                             .ackPolicy(AckPolicy.Explicit)
                             .ackWait(ACK_WAIT)
                             .maxAckPending(1)
+                            .maxDeliver(-1)
                             .build()
                     )
                     .build()
-            connection.jetStream().subscribe(SUBJECT, options).also {
-                subscription = it
-                LOG.infof("Consuming %s on %s (durable=%s)", SUBJECT, stream, durable)
+            connection.jetStream().subscribe(lane.subjectFilter, options).also {
+                lane.subscription = it
+                LOG.infof("Score consumer subscribed (stream=%s, durable=%s)", stream, durable)
             }
         } catch (error: Exception) {
             // Most likely the stream or this service's NATS user is not provisioned yet. The HTTP
             // API is unaffected; the next poll tries again.
-            LOG.warnf(error, "Cannot consume %s on %s", SUBJECT, stream)
+            LOG.warnf(
+                error,
+                "Score subscription unavailable (stream=%s, durable=%s)",
+                stream,
+                durable,
+            )
             null
         }
     }
 
     companion object {
-        const val SUBJECT_PREFIX = "leaderboard.score.submitted."
-        const val SUBJECT = "leaderboard.score.submitted.>"
+        internal const val LEGACY_STREAM = "LEADERBOARD_SCORES"
         private val FETCH_TIMEOUT: Duration = Duration.ofMillis(500)
         private val ACK_WAIT: Duration = Duration.ofSeconds(30)
         private val LOG: Logger = Logger.getLogger(ScoreStreamConsumer::class.java)
