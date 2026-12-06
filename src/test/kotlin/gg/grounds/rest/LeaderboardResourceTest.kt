@@ -5,6 +5,7 @@ import gg.grounds.domain.LeaderboardRepository
 import gg.grounds.domain.PlayerBoard
 import gg.grounds.domain.PlayerRank
 import gg.grounds.domain.SeasonResetResult
+import gg.grounds.domain.SubmitEffect
 import gg.grounds.domain.SubmitMode
 import gg.grounds.domain.SubmitOutcome
 import gg.grounds.domain.TableEntry
@@ -29,6 +30,18 @@ class LeaderboardResourceTest {
 
     private val repo = FakeRepository()
     private val resource = LeaderboardResource(repo, topLimitCap = 1000, reads = rankingReads(repo))
+
+    @Test
+    fun `a revision requires a positive value and REPLACE mode`() {
+        listOf("MAX" to 1L, "ACCUMULATE" to 1L, "REPLACE" to 0L).forEach { (mode, revision) ->
+            assertThrows<InvalidRequestException> {
+                resource.submitScore(
+                    BOARD,
+                    SubmitScoreRequest(PLAYER.toString(), 12, mode, revision = revision),
+                )
+            }
+        }
+    }
 
     @Test
     fun `table reads are capped and reject more than four metrics`() {
@@ -243,16 +256,23 @@ class LeaderboardResourceTest {
 
         override fun submitScore(
             boardId: String,
-            seasonId: String,
+            seasonId: String?,
             playerId: UUID,
             score: Long,
             mode: SubmitMode,
             idempotencyKey: String?,
+            revision: Long?,
         ): SubmitOutcome {
-            lastSubmitSeason = seasonId
+            val resolved = seasonId ?: activeSeason(boardId)
+            lastSubmitSeason = resolved
             lastSubmitMode = mode
             lastIdempotencyKey = idempotencyKey
-            return SubmitOutcome(effectiveScore = score, rank = 1, deduplicated = false)
+            return SubmitOutcome(
+                effectiveScore = score,
+                rank = 1,
+                seasonId = resolved,
+                effect = SubmitEffect.APPLIED,
+            )
         }
 
         override fun getTop(boardId: String, seasonId: String, limit: Int): List<TopEntry> {

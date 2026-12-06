@@ -17,15 +17,17 @@ interface LeaderboardRepository {
 
     /**
      * Apply a score submission. Honours [mode] (REPLACE / ACCUMULATE / MAX) and idempotency-keys
-     * (same key within the configured window → returns the previously-computed outcome).
+     * (same key within the configured window → returns the previously-computed outcome). A null
+     * season uses the active season after the transaction acquires any revision lock.
      */
     fun submitScore(
         boardId: String,
-        seasonId: String,
+        seasonId: String?,
         playerId: UUID,
         score: Long,
         mode: SubmitMode,
         idempotencyKey: String?,
+        revision: Long? = null,
     ): SubmitOutcome
 
     /**
@@ -69,7 +71,18 @@ interface LeaderboardRepository {
     ): SeasonResetResult
 }
 
-data class SubmitOutcome(val effectiveScore: Long, val rank: Int, val deduplicated: Boolean)
+enum class SubmitEffect {
+    APPLIED,
+    REVISION_ADVANCED,
+    DEDUPLICATED,
+}
+
+data class SubmitOutcome(
+    val effectiveScore: Long,
+    val rank: Int,
+    val seasonId: String,
+    val effect: SubmitEffect,
+)
 
 data class TopEntry(
     val rank: Int,

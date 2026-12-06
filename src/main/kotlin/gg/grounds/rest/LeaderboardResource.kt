@@ -2,7 +2,9 @@ package gg.grounds.rest
 
 import gg.grounds.auth.AuthGuard
 import gg.grounds.domain.LeaderboardRepository
+import gg.grounds.domain.SubmitEffect
 import gg.grounds.domain.SubmitMode
+import gg.grounds.domain.SubmitOutcome
 import gg.grounds.reads.LeaderboardReads
 import jakarta.inject.Inject
 import jakarta.ws.rs.Consumes
@@ -57,28 +59,33 @@ constructor(
         @PathParam("boardId") boardId: String?,
         request: SubmitScoreRequest?,
     ): SubmitScoreResponse {
+        val outcome = applyScore(boardId, request)
+        return SubmitScoreResponse(
+            effectiveScore = outcome.effectiveScore,
+            rank = outcome.rank,
+            seasonId = outcome.seasonId,
+            deduplicated = outcome.effect == SubmitEffect.DEDUPLICATED,
+        )
+    }
+
+    internal fun applyScore(boardId: String?, request: SubmitScoreRequest?): SubmitOutcome {
         val board = requireBoardId(boardId)
         val body = request ?: throw InvalidRequestException("A request body is required.")
         val playerId = parsePlayerId(body.playerId)
         val score = body.score ?: throw InvalidRequestException("score is required.")
         val mode = parseMode(body.mode)
-        val seasonId = body.seasonId?.takeIf { it.isNotBlank() } ?: repo.activeSeason(board)
+        if (body.revision != null && (body.revision <= 0 || mode != SubmitMode.REPLACE)) {
+            throw InvalidRequestException("revision must be positive and requires REPLACE mode.")
+        }
 
-        val outcome =
-            repo.submitScore(
-                boardId = board,
-                seasonId = seasonId,
-                playerId = playerId,
-                score = score,
-                mode = mode,
-                idempotencyKey = body.idempotencyKey?.takeIf { it.isNotBlank() },
-            )
-
-        return SubmitScoreResponse(
-            effectiveScore = outcome.effectiveScore,
-            rank = outcome.rank,
-            seasonId = seasonId,
-            deduplicated = outcome.deduplicated,
+        return repo.submitScore(
+            boardId = board,
+            seasonId = body.seasonId?.takeIf { it.isNotBlank() },
+            playerId = playerId,
+            score = score,
+            mode = mode,
+            revision = body.revision,
+            idempotencyKey = body.idempotencyKey?.takeIf { it.isNotBlank() },
         )
     }
 

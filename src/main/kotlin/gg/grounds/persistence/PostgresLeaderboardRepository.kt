@@ -5,6 +5,7 @@ import gg.grounds.domain.LeaderboardRepository
 import gg.grounds.domain.PlayerBoard
 import gg.grounds.domain.PlayerRank
 import gg.grounds.domain.SeasonResetResult
+import gg.grounds.domain.SubmitEffect
 import gg.grounds.domain.SubmitMode
 import gg.grounds.domain.SubmitOutcome
 import gg.grounds.domain.TableEntry
@@ -21,53 +22,81 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
     LeaderboardRepository {
 
     override fun activeSeason(boardId: String): String =
-        dataSource.connection.use { c ->
-            c.prepareStatement(
-                    "SELECT season_id FROM leaderboard_active_seasons WHERE board_id = ?"
-                )
-                .use { ps ->
-                    ps.setString(1, boardId)
-                    ps.executeQuery().use { rs ->
-                        if (rs.next()) rs.getString(1) else DEFAULT_SEASON
-                    }
-                }
-        }
+        dataSource.connection.use { c -> activeSeason(c, boardId) }
+
+    private fun activeSeason(c: Connection, boardId: String): String =
+        c.prepareStatement("SELECT season_id FROM leaderboard_active_seasons WHERE board_id = ?")
+            .use { ps ->
+                ps.setString(1, boardId)
+                ps.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else DEFAULT_SEASON }
+            }
 
     override fun submitScore(
         boardId: String,
-        seasonId: String,
+        seasonId: String?,
         playerId: UUID,
         score: Long,
         mode: SubmitMode,
         idempotencyKey: String?,
+        revision: Long?,
     ): SubmitOutcome {
         return dataSource.connection.use { c ->
             c.autoCommit = false
             try {
-                // Idempotency: claim the key first, in the same transaction as the write. A
+                val superseded =
+                    revision != null && !advanceRevision(c, boardId, playerId, revision)
+                // A waiting REPLACE must resolve the season after it acquires its revision lock.
+                val season = seasonId ?: activeSeason(c, boardId)
+                if (superseded) {
+                    // The conflicting revision row remains locked until commit. Return the actual
+                    // standing in the requested season, including rank zero after a season reset.
+                    val current = playerScore(c, boardId, season, playerId)
+                    val rank = current?.let { computeRank(c, boardId, season, it) } ?: 0
+                    c.commit()
+                    return@use SubmitOutcome(current ?: 0, rank, season, SubmitEffect.DEDUPLICATED)
+                }
+                // Claim the key in the same transaction as the revision and score write. A
                 // concurrent submit with the same key blocks on the primary key until this one
                 // commits and then claims nothing, so two deliveries of one event (the HTTP path
                 // and the stream consumer, or two consumer replicas) can never both apply it. A
                 // read-then-insert check could not promise that.
                 if (
                     idempotencyKey != null &&
-                        !claimIdempotency(c, idempotencyKey, boardId, playerId)
+                        !claimIdempotency(
+                            c,
+                            idempotencyKey,
+                            boardId,
+                            playerId,
+                            revisionFenced = revision != null,
+                        )
                 ) {
                     c.rollback()
                     val prior =
                         lookupIdempotency(c, idempotencyKey)
                             ?: error("idempotency key $idempotencyKey vanished after a conflict")
-                    val rank = computeRank(c, boardId, seasonId, prior)
+                    val rank = computeRank(c, boardId, season, prior)
                     c.commit()
-                    return@use SubmitOutcome(prior, rank, deduplicated = true)
+                    return@use SubmitOutcome(prior, rank, season, SubmitEffect.DEDUPLICATED)
                 }
-                val effective = applyMode(c, boardId, seasonId, playerId, score, mode)
+                val updated =
+                    applyMode(
+                        c,
+                        boardId,
+                        season,
+                        playerId,
+                        score,
+                        mode,
+                        versioned = revision != null,
+                    )
+                val effective = updated ?: score
                 if (idempotencyKey != null) {
                     recordEffectiveScore(c, idempotencyKey, effective)
                 }
-                val rank = computeRank(c, boardId, seasonId, effective)
+                val rank = computeRank(c, boardId, season, effective)
                 c.commit()
-                SubmitOutcome(effective, rank, deduplicated = false)
+                val effect =
+                    if (updated == null) SubmitEffect.REVISION_ADVANCED else SubmitEffect.APPLIED
+                SubmitOutcome(effective, rank, season, effect)
             } catch (e: Exception) {
                 c.rollback()
                 throw e
@@ -176,18 +205,7 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
             // entries beat it. Single-pass with a window function would
             // be cleaner but Postgres optimises this pattern well with
             // the (board, season, score DESC) index.
-            val score =
-                c.prepareStatement(
-                        "SELECT score FROM leaderboard_entries WHERE board_id = ? AND season_id = ? AND player_id = ?"
-                    )
-                    .use { ps ->
-                        ps.setString(1, boardId)
-                        ps.setString(2, seasonId)
-                        ps.setObject(3, playerId)
-                        ps.executeQuery().use { rs ->
-                            if (rs.next()) rs.getLong(1) else return@use null
-                        }
-                    } ?: return null
+            val score = playerScore(c, boardId, seasonId, playerId) ?: return null
 
             val rank = computeRank(c, boardId, seasonId, score)
             PlayerRank(rank = rank, score = score)
@@ -268,16 +286,7 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
         dataSource.connection.use { c ->
             c.autoCommit = false
             try {
-                val current =
-                    c.prepareStatement(
-                            "SELECT season_id FROM leaderboard_active_seasons WHERE board_id = ?"
-                        )
-                        .use { ps ->
-                            ps.setString(1, boardId)
-                            ps.executeQuery().use { rs ->
-                                if (rs.next()) rs.getString(1) else DEFAULT_SEASON
-                            }
-                        }
+                val current = activeSeason(c, boardId)
                 if (current != closingSeasonId) {
                     // Already rolled past closingSeasonId — no-op.
                     c.commit()
@@ -322,6 +331,40 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
             }
         }
 
+    private fun advanceRevision(
+        c: Connection,
+        boardId: String,
+        playerId: UUID,
+        revision: Long,
+    ): Boolean =
+        c.prepareStatement(
+                """INSERT INTO leaderboard_score_revisions (board_id, player_id, revision) VALUES (?, ?, ?)
+               ON CONFLICT (board_id, player_id) DO UPDATE SET revision = EXCLUDED.revision
+               WHERE leaderboard_score_revisions.revision < EXCLUDED.revision"""
+            )
+            .use { ps ->
+                ps.setString(1, boardId)
+                ps.setObject(2, playerId)
+                ps.setLong(3, revision)
+                ps.executeUpdate() == 1
+            }
+
+    private fun playerScore(
+        c: Connection,
+        boardId: String,
+        seasonId: String,
+        playerId: UUID,
+    ): Long? =
+        c.prepareStatement(
+                "SELECT score FROM leaderboard_entries WHERE board_id = ? AND season_id = ? AND player_id = ?"
+            )
+            .use { ps ->
+                ps.setString(1, boardId)
+                ps.setString(2, seasonId)
+                ps.setObject(3, playerId)
+                ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
+            }
+
     private fun applyMode(
         c: Connection,
         boardId: String,
@@ -329,7 +372,10 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
         playerId: UUID,
         score: Long,
         mode: SubmitMode,
-    ): Long {
+        versioned: Boolean,
+    ): Long? {
+        val replaceCondition =
+            if (versioned) "WHERE leaderboard_entries.score <> EXCLUDED.score" else ""
         val sql =
             when (mode) {
                 SubmitMode.REPLACE ->
@@ -338,6 +384,7 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
                 VALUES (?, ?, ?, ?, NOW())
                 ON CONFLICT (board_id, season_id, player_id) DO UPDATE
                 SET score = EXCLUDED.score, last_updated = NOW()
+                $replaceCondition
                 RETURNING score
             """
                 SubmitMode.ACCUMULATE ->
@@ -364,8 +411,13 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
             ps.setObject(3, playerId)
             ps.setLong(4, score)
             ps.executeQuery().use { rs ->
-                check(rs.next()) { "applyMode RETURNING did not produce a row" }
-                rs.getLong(1)
+                if (rs.next()) rs.getLong(1)
+                else {
+                    check(versioned && mode == SubmitMode.REPLACE) {
+                        "score write did not return a row"
+                    }
+                    null // The existing row already held this versioned REPLACE value.
+                }
             }
         }
     }
@@ -391,11 +443,18 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
             }
 
     /** True when this transaction now owns [key]; false when an earlier submit already did. */
-    private fun claimIdempotency(c: Connection, key: String, boardId: String, playerId: UUID) =
+    private fun claimIdempotency(
+        c: Connection,
+        key: String,
+        boardId: String,
+        playerId: UUID,
+        revisionFenced: Boolean,
+    ) =
         c.prepareStatement(
                 """
-                INSERT INTO leaderboard_submit_idempotency (idempotency_key, board_id, player_id, effective_score)
-                VALUES (?, ?, ?, 0)
+                INSERT INTO leaderboard_submit_idempotency
+                    (idempotency_key, board_id, player_id, effective_score, revision_fenced)
+                VALUES (?, ?, ?, 0, ?)
                 ON CONFLICT (idempotency_key) DO NOTHING
                 """
                     .trimIndent()
@@ -404,6 +463,7 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
                 ps.setString(1, key)
                 ps.setString(2, boardId)
                 ps.setObject(3, playerId)
+                ps.setBoolean(4, revisionFenced)
                 ps.executeUpdate() == 1
             }
 

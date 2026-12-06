@@ -1,6 +1,7 @@
 package gg.grounds.events
 
 import gg.grounds.domain.LeaderboardRepository
+import gg.grounds.domain.SubmitEffect
 import gg.grounds.domain.SubmitMode
 import gg.grounds.domain.SubmitOutcome
 import gg.grounds.rest.LeaderboardResource
@@ -17,6 +18,7 @@ import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.isNull
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
@@ -26,7 +28,7 @@ import tools.jackson.module.kotlin.jacksonObjectMapper
 /** What a stream message turns into: applied, deduplicated, discarded, or left for a retry. */
 class ScoreStreamConsumerTest {
 
-    private val repo: LeaderboardRepository = mock { on { activeSeason(any()) } doReturn "s1" }
+    private val repo: LeaderboardRepository = mock()
     private val consumer =
         ScoreStreamConsumer(
             nats = NatsConnector("nats://unused:4222"),
@@ -46,8 +48,10 @@ class ScoreStreamConsumerTest {
 
     @Test
     fun `a score is applied to the board named by the rest of the subject`() {
-        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull()))
-            .doReturn(SubmitOutcome(2512, 1, deduplicated = false))
+        whenever(
+                repo.submitScore(any(), anyOrNull(), any(), any(), any(), anyOrNull(), anyOrNull())
+            )
+            .doReturn(SubmitOutcome(2512, 1, "s1", SubmitEffect.APPLIED))
 
         val outcome = consumer.handle("leaderboard.score.submitted.bedwars.solos", body())
 
@@ -55,18 +59,21 @@ class ScoreStreamConsumerTest {
         verify(repo)
             .submitScore(
                 eq("bedwars.solos"),
-                eq("s1"),
+                isNull(),
                 eq(PLAYER),
                 eq(2512L),
                 eq(SubmitMode.REPLACE),
                 eq("m1:$PLAYER"),
+                anyOrNull(),
             )
     }
 
     @Test
     fun `a redelivered score is acknowledged as a duplicate, not applied again`() {
-        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull()))
-            .doReturn(SubmitOutcome(2512, 1, deduplicated = true))
+        whenever(
+                repo.submitScore(any(), anyOrNull(), any(), any(), any(), anyOrNull(), anyOrNull())
+            )
+            .doReturn(SubmitOutcome(2512, 1, "s1", SubmitEffect.DEDUPLICATED))
 
         assertEquals(
             ScoreStreamConsumer.Outcome.DEDUPLICATED,
@@ -80,7 +87,8 @@ class ScoreStreamConsumerTest {
             ScoreStreamConsumer.Outcome.INVALID,
             consumer.handle("leaderboard.score.submitted.duel", body(key = null)),
         )
-        verify(repo, never()).submitScore(any(), any(), any(), any(), any(), anyOrNull())
+        verify(repo, never())
+            .submitScore(any(), anyOrNull(), any(), any(), any(), anyOrNull(), anyOrNull())
     }
 
     @Test
@@ -101,7 +109,9 @@ class ScoreStreamConsumerTest {
 
     @Test
     fun `a database failure is thrown so the message is redelivered`() {
-        whenever(repo.submitScore(any(), any(), any(), any(), any(), anyOrNull()))
+        whenever(
+                repo.submitScore(any(), anyOrNull(), any(), any(), any(), anyOrNull(), anyOrNull())
+            )
             .doThrow(RuntimeException(SQLException("connection refused")))
 
         assertThrows<RuntimeException> {
