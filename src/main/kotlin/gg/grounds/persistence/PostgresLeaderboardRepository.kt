@@ -62,7 +62,13 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
                 // read-then-insert check could not promise that.
                 if (
                     idempotencyKey != null &&
-                        !claimIdempotency(c, idempotencyKey, boardId, playerId)
+                        !claimIdempotency(
+                            c,
+                            idempotencyKey,
+                            boardId,
+                            playerId,
+                            revisionFenced = revision != null,
+                        )
                 ) {
                     c.rollback()
                     val prior =
@@ -437,11 +443,18 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
             }
 
     /** True when this transaction now owns [key]; false when an earlier submit already did. */
-    private fun claimIdempotency(c: Connection, key: String, boardId: String, playerId: UUID) =
+    private fun claimIdempotency(
+        c: Connection,
+        key: String,
+        boardId: String,
+        playerId: UUID,
+        revisionFenced: Boolean,
+    ) =
         c.prepareStatement(
                 """
-                INSERT INTO leaderboard_submit_idempotency (idempotency_key, board_id, player_id, effective_score)
-                VALUES (?, ?, ?, 0)
+                INSERT INTO leaderboard_submit_idempotency
+                    (idempotency_key, board_id, player_id, effective_score, revision_fenced)
+                VALUES (?, ?, ?, 0, ?)
                 ON CONFLICT (idempotency_key) DO NOTHING
                 """
                     .trimIndent()
@@ -450,6 +463,7 @@ class PostgresLeaderboardRepository @Inject constructor(private val dataSource: 
                 ps.setString(1, key)
                 ps.setString(2, boardId)
                 ps.setObject(3, playerId)
+                ps.setBoolean(4, revisionFenced)
                 ps.executeUpdate() == 1
             }
 

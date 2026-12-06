@@ -1,6 +1,7 @@
 package gg.grounds.events
 
 import gg.grounds.domain.LeaderboardRepository
+import gg.grounds.domain.SubmitEffect
 import gg.grounds.domain.SubmitMode
 import gg.grounds.persistence.IdempotencyPruner
 import gg.grounds.persistence.PostgresLeaderboardRepository
@@ -575,15 +576,18 @@ class ScoreStreamIT {
     }
 
     @Test
-    fun `the pruner forgets keys older than the window and keeps recent ones`() {
+    fun `the pruner removes only old version-fenced keys`() {
         val old = UUID.randomUUID()
         val recent = UUID.randomUUID()
-        repo.submitScore("duel", "s0", old, 1, SubmitMode.REPLACE, "old")
+        val legacy = UUID.randomUUID()
+        repo.submitScore("duel", "s0", old, 1, SubmitMode.REPLACE, "old", revision = 1)
         repo.submitScore("duel", "s0", recent, 1, SubmitMode.REPLACE, "recent")
+        repo.submitScore("wins", "s0", legacy, 1, SubmitMode.ACCUMULATE, "legacy")
         dataSource.connection.use { c ->
             c.createStatement().use {
                 it.execute(
-                    "UPDATE leaderboard_submit_idempotency SET seen_at = NOW() - INTERVAL '9 days' WHERE idempotency_key = 'old'"
+                    "UPDATE leaderboard_submit_idempotency SET seen_at = NOW() - INTERVAL '9 days' " +
+                        "WHERE idempotency_key IN ('old', 'legacy')"
                 )
             }
         }
@@ -592,13 +596,34 @@ class ScoreStreamIT {
 
         assertEquals(1, removed)
         assertEquals(
-            listOf("recent"),
+            listOf("legacy", "recent"),
             dataSource.connection.use { c ->
                 c.createStatement().use { s ->
                     s.executeQuery("SELECT idempotency_key FROM leaderboard_submit_idempotency")
-                        .use { rs -> buildList { while (rs.next()) add(rs.getString(1)) } }
+                        .use { rs -> buildList { while (rs.next()) add(rs.getString(1)) }.sorted() }
                 }
             },
         )
+    }
+
+    @Test
+    fun `an aged unversioned accumulate retry remains deduplicated`() {
+        val player = UUID.randomUUID()
+        repo.submitScore("wins", "s0", player, 7, SubmitMode.ACCUMULATE, "lost-response")
+        dataSource.connection.use { c ->
+            c.createStatement().use {
+                it.execute(
+                    "UPDATE leaderboard_submit_idempotency SET seen_at = NOW() - INTERVAL '9 days' " +
+                        "WHERE idempotency_key = 'lost-response'"
+                )
+            }
+        }
+
+        assertEquals(0, IdempotencyPruner(dataSource, Duration.ofDays(8), enabled = true).prune())
+        val retry =
+            repo.submitScore("wins", "s0", player, 7, SubmitMode.ACCUMULATE, "lost-response")
+        assertEquals(7L, retry.effectiveScore)
+        assertEquals(SubmitEffect.DEDUPLICATED, retry.effect)
+        assertEquals(7L, score("wins", player))
     }
 }

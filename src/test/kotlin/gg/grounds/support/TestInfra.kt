@@ -55,6 +55,7 @@ object TestInfra {
                 "V1__create_leaderboard.sql",
                 "V2__leaderboard_entries_player_idx.sql",
                 "V3__score_revisions.sql",
+                "V4__idempotency_retention_fence.sql",
             )
             .map { name -> TestInfra::class.java.getResource("/db/migration/$name")!!.readText() }
 }
