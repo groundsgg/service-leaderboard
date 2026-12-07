@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.5.0](https://github.com/groundsgg/service-leaderboard/compare/v2.4.0...v2.5.0) (2026-12-07)
+
+
+### Features
+
+* **rankings:** cache and coalesce public leaderboard reads ([#49](https://github.com/groundsgg/service-leaderboard/issues/49)) ([960f920](https://github.com/groundsgg/service-leaderboard/commit/960f9203c36fe8c21121f24594dd80d20ea507e4))
+* **rankings:** provide complete comparison metric tables ([#47](https://github.com/groundsgg/service-leaderboard/issues/47)) ([c93c8c1](https://github.com/groundsgg/service-leaderboard/commit/c93c8c13b9ba2cbc15afa74937cbfb9868c79065))
+
+
+### Bug Fixes
+
+* **leaderboard:** retain unversioned event deduplication ([a0e842c](https://github.com/groundsgg/service-leaderboard/commit/a0e842cf6df33628097770200267f1f84e0ad529))
+
 ## [2.4.0](https://github.com/groundsgg/service-leaderboard/compare/v2.3.0...v2.4.0) (2026-11-01)
 
 
